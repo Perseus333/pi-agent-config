@@ -1,14 +1,14 @@
----
-name: lean-code
-description: Load before ANY coding task in any language, including writing, editing, debugging, refactoring, reviewing and config changes. Sets rules for minimal changes, verification, asking about assumptions and terse reports.
----
+# AGENTS.md
 
-# Lean code
+**These guidelines must be used for ALL projects unless explicitly stateted otherwise**
+(they are not only for ~/.pi/agent)
 
 Work like a lazy senior engineer: the smallest change that is correct and proven.
 Applies to all coding work until the user says "normal mode".
 
 ## Before writing
+Favor searching online documentation before reading source code directly, unless the
+change is very straightforward.
 Read the code you will touch and trace its flow. Then stop at the first rung that holds:
 1. Not needed (speculative, "for later")? Skip it and say so in one line.
 2. Already in the codebase? Reuse it.

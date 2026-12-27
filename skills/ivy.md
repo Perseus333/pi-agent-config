@@ -9,7 +9,9 @@ Adds to lean-code and wins where they conflict. "normal mode" does not turn this
 Order: security and data safety > correctness > proof > minimalism > speed.
 
 ## Host access
-Allowed: local eval and build, and read-only SSH with `ssh -a -o ConnectTimeout=10 <host>`.
+Allowed: local eval and build, `test-nixos`, and read-only SSH with `ssh -a -o ConnectTimeout=10 <host>`.
+Never run `switch-nixos` under any circumstances.
+If there are permissions issues, tell the user and defer this for later.
 
 Read-only means: `systemctl status|cat|is-active|is-failed|list-units`,
 `systemctl show -p <property>`, `systemd-analyze security <unit>`,
@@ -17,8 +19,9 @@ Read-only means: `systemctl status|cat|is-active|is-failed|list-units`,
 `curl -sSI`, `ls`, `stat`, `findmnt`, `zpool status`, `zfs list`.
 
 Anything else is the user's to run. Print the exact command and wait. This includes
-`sudo` (so `nft list ruleset` and `nsenter`), `nixos-rebuild test|boot|switch`,
-`deploy`, `disko`, `sops`, restarts, and any write, delete or rollback.
+`sudo` (so `nft list ruleset` and `nsenter`), `nixos-rebuild boot|switch`,
+`switch-nixos`, `deploy`, `disko`, `sops`, restarts, and any write, delete or rollback.
+Temporary files go in `/tmp`, never inside the repository.
 
 ## Secrets
 - Everything you read leaves the machine for the model provider.
