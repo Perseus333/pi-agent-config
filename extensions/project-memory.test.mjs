@@ -42,7 +42,7 @@ const pi = {
 };
 register(pi);
 
-const cwd = `/tmp/project-memory-test-${process.pid}`;
+const cwd = `/tmp/pi-agent/project-memory-test-${process.pid}`;
 const ctx = { cwd, hasUI: false };
 let memoryFile;
 
