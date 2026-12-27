@@ -2,30 +2,32 @@
  * DeepSeek-style thinking trace for Pi.
  *
  * Each user turn's thinking blocks and tool calls are grouped into one
- * collapsible trace:
+ * collapsible trace. Thinking blocks and tool calls share one indexed item
+ * list:
  *
  *   Collapsed:
  *     Thought for 12s
  *     <assistant output>
  *
  *   Expanded:
- *     Think - <thinking preview>
- *     [1] bash - <command preview>
- *     Think - <thinking preview>
- *     [2] read - <path preview>
+ *     [1] Think - <thinking preview>
+ *     [2] bash - <command preview>
+ *     [3] Think - <thinking preview>
+ *     [4] read - <path preview>
  *     <assistant output>
  *
  * While a turn is still working (thinking or running tools), its trace stays
  * expanded. Once the final assistant message finishes, the trace collapses by
- * default. Clicking the trace header toggles it. Ctrl+T toggles between
- * auto-collapse mode and showing all traces expanded.
+ * default. Clicking the trace header toggles the trace between the
+ * "Thought for Xs" header and the item summary list.
  *
- * Individual tools have indexes and can be toggled open/closed with:
- *   - Alt+T, then the index, then Enter
+ * Individual thinking/tool items can be toggled open/closed with:
+ *   - Ctrl+T, then the index, then Enter
  *   - /tool <index>
- *   - clicking the tool summary line
+ *   - clicking the item summary line or the expanded block
  *
- * Pressing Ctrl+O still expands/collapses all traces and all tool details.
+ * Pressing Ctrl+O toggles all traces between collapsed and the summary list;
+ * it does not expand individual item outputs.
  *
  * This pairs with `"hideThinkingBlock": true` in settings.json for the default
  * auto-collapse mode.
@@ -44,6 +46,7 @@ import {
   MouseRegion,
   Spacer,
   Text,
+  isKeyRelease,
   matchesKey,
 } from "@earendil-works/pi-tui";
 
@@ -58,10 +61,36 @@ type TraceState = {
   uiContext?: any;
   pendingToolNumber?: string;
   unsubscribeInput?: () => void;
-  modeStates: WeakMap<object, { nextToolIndex: number }>;
+  modeStates: WeakMap<object, { nextItemIndex: number }>;
   componentToTrace: WeakMap<object, any>;
   patched: boolean;
 };
+
+class ClickToToggle {
+  child: any;
+  onClick: () => void;
+
+  constructor(child: any, onClick: () => void) {
+    this.child = child;
+    this.onClick = onClick;
+  }
+
+  render(width: number): string[] {
+    return this.child.render(width);
+  }
+
+  invalidate(): void {
+    this.child.invalidate?.();
+  }
+
+  handleMouse(event: any): any {
+    if (event?.type === "click" && event.button === "left") {
+      this.onClick();
+      return { handled: true };
+    }
+    return undefined;
+  }
+}
 
 const state: TraceState =
   (globalThis as any)[STATE_KEY] ??
@@ -159,27 +188,28 @@ function isTraceComponent(child: any): boolean {
   return !!child && child[TRACE_KEY] === true;
 }
 
-function getModeState(mode: any): { nextToolIndex: number } {
+function getModeState(mode: any): { nextItemIndex: number } {
   let modeState = state.modeStates.get(mode);
   if (!modeState) {
-    modeState = { nextToolIndex: 1 };
+    modeState = { nextItemIndex: 1 };
     state.modeStates.set(mode, modeState);
   }
   return modeState;
 }
 
-class TurnTraceComponent extends Container {
+export class TurnTraceComponent extends Container {
   [TRACE_KEY] = true;
   mode: any;
-  modeState: { nextToolIndex: number };
+  modeState: { nextItemIndex: number };
   assistantComponents: any[] = [];
   toolItems = new Map<string, any>();
+  thinkItems = new Map<string, any>();
   manualExpanded: boolean | undefined;
   expanded = false;
   completed = false;
   dirty = true;
 
-  constructor(mode: any, modeState: { nextToolIndex: number }) {
+  constructor(mode: any, modeState: { nextItemIndex: number }) {
     super();
     this.mode = mode;
     this.modeState = modeState;
@@ -197,16 +227,23 @@ class TurnTraceComponent extends Container {
     this.dirty = true;
   }
 
+  ensureIndex(item: any): void {
+    if (item.index === undefined) {
+      item.index = this.modeState.nextItemIndex++;
+    }
+  }
+
   getOrCreateToolItem(callId: string, name: string, args: unknown): any {
     let item = this.toolItems.get(callId);
     if (!item) {
       item = {
+        kind: "tool",
         callId,
-        index: this.modeState.nextToolIndex++,
+        index: undefined,
         name,
         args,
         component: undefined,
-        expanded: !!this.mode?.toolOutputExpanded,
+        expanded: false,
       };
       this.toolItems.set(callId, item);
     }
@@ -217,6 +254,27 @@ class TurnTraceComponent extends Container {
       item.args = item.component?.args ?? args;
     }
     return item;
+  }
+
+  getOrCreateThinkItem(key: string, text: string): any {
+    let item = this.thinkItems.get(key);
+    if (!item) {
+      item = {
+        kind: "think",
+        key,
+        index: undefined,
+        text,
+        expanded: false,
+      };
+      this.thinkItems.set(key, item);
+    } else {
+      item.text = text;
+    }
+    return item;
+  }
+
+  allItems(): any[] {
+    return [...this.thinkItems.values(), ...this.toolItems.values()];
   }
 
   attachTool(component: any): void {
@@ -306,11 +364,13 @@ class TurnTraceComponent extends Container {
   collectItems(): any[] {
     const items: any[] = [];
     const seenCalls = new Set<string>();
-    for (const comp of this.assistantComponents) {
+    for (let compIndex = 0; compIndex < this.assistantComponents.length; compIndex++) {
+      const comp = this.assistantComponents[compIndex];
       const msg = comp?.lastMessage;
       if (!msg || !Array.isArray(msg.content)) {
         continue;
       }
+      let thinkRunIndex = 0;
       for (let i = 0; i < msg.content.length; i++) {
         const block = msg.content[i];
         if (block?.type === "thinking") {
@@ -329,8 +389,12 @@ class TurnTraceComponent extends Container {
             }
           }
           i = j - 1;
+          const runIndex = thinkRunIndex++;
           if (parts.length > 0) {
-            items.push({ kind: "think", text: parts.join("\n\n") });
+            const key = `${compIndex}:${runIndex}`;
+            const think = this.getOrCreateThinkItem(key, parts.join("\n\n"));
+            this.ensureIndex(think);
+            items.push({ kind: "think", item: think });
           }
         } else if (block?.type === "toolCall") {
           const tool = this.getOrCreateToolItem(
@@ -342,6 +406,7 @@ class TurnTraceComponent extends Container {
             tool.name = tool.component.toolName ?? tool.name;
             tool.args = tool.component.args ?? tool.args;
           }
+          this.ensureIndex(tool);
           seenCalls.add(block.id);
           items.push({ kind: "tool", item: tool });
         }
@@ -413,15 +478,42 @@ class TurnTraceComponent extends Container {
       }),
     );
 
+    const items = this.collectItems();
     if (this.expanded) {
-      for (const item of this.collectItems()) {
-        if (item.kind === "think") {
+      for (const entry of items) {
+        const item = entry.item;
+        if (entry.kind === "think") {
           const preview = firstLinePreview(item.text);
-          this.addChild(
-            new Text(italic(fg("thinkingText", `Think - ${preview}`)), pad, 0),
+          const summaryText = italic(
+            fg("thinkingText", `[${item.index}] Think - ${preview}`),
           );
+          const summary = new Text(summaryText, pad, 0);
+          this.addChild(
+            new MouseRegion(summary, (event: any) => {
+              if (event.type !== "click" || event.button !== "left") {
+                return undefined;
+              }
+              this.toggleItem(item);
+              return { handled: true };
+            }),
+          );
+          if (item.expanded) {
+            const content = new Markdown(
+              item.text,
+              pad,
+              0,
+              this.getMarkdownTheme(),
+              {
+                color: (text: string) => fg("thinkingText", text),
+                italic: true,
+              },
+            );
+            this.addChild(
+              new ClickToToggle(content, () => this.toggleItem(item)),
+            );
+          }
         } else {
-          const tool = item.item;
+          const tool = item;
           const toolName = tool.name || "tool";
           const nameStyled = tool.component?.result?.isError
             ? fg("error", toolName)
@@ -437,7 +529,7 @@ class TurnTraceComponent extends Container {
               if (event.type !== "click" || event.button !== "left") {
                 return undefined;
               }
-              this.toggleTool(tool);
+              this.toggleItem(tool);
               return { handled: true };
             }),
           );
@@ -445,7 +537,9 @@ class TurnTraceComponent extends Container {
             if (!tool.component.expanded) {
               tool.component.setExpanded(true);
             }
-            this.addChild(tool.component);
+            this.addChild(
+              new ClickToToggle(tool.component, () => this.toggleItem(tool)),
+            );
           }
         }
       }
@@ -516,9 +610,9 @@ class TurnTraceComponent extends Container {
     this.mode?.ui?.requestRender?.();
   }
 
-  toggleTool(tool: any): void {
-    tool.expanded = !tool.expanded;
-    if (tool.expanded && !this.expanded) {
+  toggleItem(item: any): void {
+    item.expanded = !item.expanded;
+    if (item.expanded && !this.expanded) {
       this.manualExpanded = true;
       this.expanded = true;
     }
@@ -527,13 +621,15 @@ class TurnTraceComponent extends Container {
     this.mode?.ui?.requestRender?.();
   }
 
+  toggleTool(tool: any): void {
+    this.toggleItem(tool);
+  }
+
   // Built-in Ctrl+O calls setExpanded() on expandable transcript components.
+  // It toggles trace summaries only; individual item outputs stay as they are.
   setExpanded(expanded: boolean): void {
     this.manualExpanded = expanded;
     this.expanded = expanded;
-    for (const tool of this.toolItems.values()) {
-      tool.expanded = expanded;
-    }
     this.dirty = true;
     this.sync(this.mode, true);
   }
@@ -550,7 +646,7 @@ class TurnTraceComponent extends Container {
 
 function createTrace(
   mode: any,
-  modeState: { nextToolIndex: number },
+  modeState: { nextItemIndex: number },
 ): TurnTraceComponent {
   return new TurnTraceComponent(mode, modeState);
 }
@@ -567,9 +663,9 @@ function organize(
   const modeState = getModeState(mode);
   const oldChildren = [...mode.chatContainer.children];
 
-  // Reset tool numbering after the transcript is cleared/rebuilt.
+  // Reset item numbering after the transcript is cleared/rebuilt.
   if (!oldChildren.some(isTraceComponent)) {
-    modeState.nextToolIndex = 1;
+    modeState.nextItemIndex = 1;
   }
 
   const newChildren: any[] = [];
@@ -665,12 +761,12 @@ function getTraces(mode: any = state.latestMode): any[] {
   return children.filter(isTraceComponent);
 }
 
-function findToolByIndex(
+function findItemByIndex(
   index: number,
   mode: any = state.latestMode,
 ): { trace: any; item: any } | undefined {
   for (const trace of getTraces(mode)) {
-    for (const item of trace.toolItems.values()) {
+    for (const item of trace.allItems()) {
       if (item.index === index) {
         return { trace, item };
       }
@@ -686,14 +782,14 @@ function toggleToolByIndex(index: number, ctx?: any): boolean {
     uiCtx?.ui?.notify?.("No active Pi session", "warning");
     return false;
   }
-  const found = findToolByIndex(index, mode);
+  const found = findItemByIndex(index, mode);
   if (!found) {
-    uiCtx?.ui?.notify?.(`No tool #${index}`, "warning");
+    uiCtx?.ui?.notify?.(`No item #${index}`, "warning");
     return false;
   }
-  found.trace.toggleTool(found.item);
+  found.trace.toggleItem(found.item);
   mode.showStatus?.(
-    `Tool #${index} ${found.item.expanded ? "expanded" : "collapsed"}`,
+    `Item #${index} ${found.item.expanded ? "expanded" : "collapsed"}`,
   );
   return true;
 }
@@ -710,7 +806,7 @@ function updatePendingStatus(): void {
   const current = state.pendingToolNumber || "_";
   ctx.ui.setStatus(
     "trace-tool",
-    `Tool #${current} (Enter toggles, Esc cancels)`,
+    `Item #${current} (Enter toggles, Esc cancels)`,
   );
 }
 
@@ -720,13 +816,23 @@ function cancelPendingToolNumber(): void {
 }
 
 function handleTerminalInput(data: string): { consume: true } | undefined {
+  // Terminal input listeners run before Pi's key-release filter; ignore releases
+  // so Kitty-protocol Ctrl+T release events do not immediately dismiss the prompt.
+  if (isKeyRelease(data)) {
+    return { consume: true };
+  }
   if (state.pendingToolNumber === undefined) {
+    if (matchesKey(data, "ctrl+t")) {
+      state.pendingToolNumber = "";
+      updatePendingStatus();
+      return { consume: true };
+    }
     return undefined;
   }
   if (
     matchesKey(data, "escape") ||
     matchesKey(data, "ctrl+c") ||
-    matchesKey(data, "alt+t")
+    matchesKey(data, "ctrl+t")
   ) {
     cancelPendingToolNumber();
     return { consume: true };
@@ -837,6 +943,19 @@ function installPatches(): void {
     this.ui?.requestRender?.();
     return result;
   };
+
+  const originalToggleToolOutputExpansion = proto.toggleToolOutputExpansion;
+  proto.toggleToolOutputExpansion = function () {
+    const traces = getTraces(this);
+    if (traces.length === 0) {
+      return originalToggleToolOutputExpansion.call(this);
+    }
+    const expand = traces.some((trace) => !trace.expanded);
+    // Keep the built-in flag opposite so setToolsExpanded() does not early-return.
+    this.toolOutputExpanded = !expand;
+    this.setToolsExpanded(expand);
+    this.showStatus?.(`Trace: ${expand ? "expanded" : "collapsed"}`);
+  };
 }
 
 export default function (pi: any): void {
@@ -870,29 +989,27 @@ export default function (pi: any): void {
     state.pendingToolNumber = undefined;
   });
 
-  pi.registerShortcut("alt+t", {
-    description: "Toggle full output for a tool by index",
-    handler: async (ctx: any) => {
-      state.uiContext = ctx;
-      state.pendingToolNumber = "";
-      updatePendingStatus();
-    },
-  });
-
   pi.registerCommand("tool", {
     description:
-      "Toggle full output for a tool by index (usage: /tool <index>)",
+      "Toggle full output for a thinking/tool item by index (usage: /tool <index>)",
     handler: async (args: string, ctx: any) => {
       state.uiContext = ctx;
       const trimmed = String(args ?? "").trim();
       if (!trimmed) {
         const entries: string[] = [];
         for (const trace of getTraces()) {
-          for (const item of trace.toolItems.values()) {
-            const name = item.name || "tool";
-            entries.push(
-              `#${item.index} ${name} - ${toolPreview(name, item.component?.args ?? item.args)}`,
-            );
+          for (const item of trace.allItems()) {
+            if (item.index === undefined) continue;
+            if (item.kind === "think") {
+              entries.push(
+                `#${item.index} Think - ${firstLinePreview(item.text)}`,
+              );
+            } else {
+              const name = item.name || "tool";
+              entries.push(
+                `#${item.index} ${name} - ${toolPreview(name, item.component?.args ?? item.args)}`,
+              );
+            }
           }
         }
         entries.sort(
@@ -900,7 +1017,7 @@ export default function (pi: any): void {
             Number(a.slice(1).split(" ")[0]) - Number(b.slice(1).split(" ")[0]),
         );
         ctx.ui.notify(
-          entries.length > 0 ? entries.join("\n") : "No tools yet",
+          entries.length > 0 ? entries.join("\n") : "No items yet",
           "info",
         );
         return;

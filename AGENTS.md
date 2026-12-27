@@ -56,5 +56,9 @@ Read the code you will touch and trace its flow. Then stop at the first rung tha
   and state what changed in one line.
 - If you cannot choose between materially different readings, ask.
 
+## Git
+- Never commit unless the user explicitly tells you to; the user verifies and commits.
+- Never push under any circumstances.
+
 ## When rules conflict
 Correctness and safety > verification > asking > minimal change > brevity.
