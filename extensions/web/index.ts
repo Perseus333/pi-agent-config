@@ -14,6 +14,8 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { convert } from "html-to-text";
 import { Type } from "typebox";
 import { spawn, type ChildProcess } from "node:child_process";
+import { lookup } from "node:dns/promises";
+import { BlockList, isIP } from "node:net";
 import { homedir } from "node:os";
 import { join } from "node:path";
 
@@ -31,6 +33,77 @@ const SEARXNG_HEALTH_URL = new URL("/healthz", SEARXNG_URL).href;
 const SEARXNG_DIR = join(homedir(), ".pi", "agent", "extensions", "web", "searx");
 const SEARXNG_RUN = join(SEARXNG_DIR, "run.sh");
 const SEARXNG_START_TIMEOUT_MS = 10_000;
+const MAX_REDIRECTS = 10;
+const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
+
+const blockedAddresses = new BlockList();
+for (const [address, prefix] of [
+  ["0.0.0.0", 8],
+  ["10.0.0.0", 8],
+  ["100.64.0.0", 10],
+  ["127.0.0.0", 8],
+  ["169.254.0.0", 16],
+  ["172.16.0.0", 12],
+  ["192.0.0.0", 24],
+  ["192.168.0.0", 16],
+  ["198.18.0.0", 15],
+  ["224.0.0.0", 4],
+  ["240.0.0.0", 4],
+] as const) {
+  blockedAddresses.addSubnet(address, prefix, "ipv4");
+}
+for (const [address, prefix] of [
+  ["::", 128],
+  ["::1", 128],
+  ["fc00::", 7],
+  ["fe80::", 10],
+  ["ff00::", 8],
+] as const) {
+  blockedAddresses.addSubnet(address, prefix, "ipv6");
+}
+
+function isBlockedAddress(address: string): boolean {
+  const bare = address.split("%")[0];
+  const family = isIP(bare);
+  if (family === 4) return blockedAddresses.check(bare, "ipv4");
+  if (family === 6) return blockedAddresses.check(bare, "ipv6");
+  return true;
+}
+
+async function assertAllowedUrl(url: URL): Promise<void> {
+  if (url.protocol !== "http:" && url.protocol !== "https:") {
+    throw new Error(
+      `Unsupported URL scheme: ${url.protocol} (only http and https)`,
+    );
+  }
+  const host = url.hostname.replace(/^\[|\]$/g, "").replace(/\.$/, "");
+  if (!host) throw new Error(`Invalid URL host: ${url.href}`);
+  if (host.endsWith(".local")) {
+    throw new Error(`Blocked local host: ${host}`);
+  }
+  if (isIP(host)) {
+    if (isBlockedAddress(host)) {
+      throw new Error(`Blocked private or local address: ${host}`);
+    }
+    return;
+  }
+  let addresses: Array<{ address: string; family: number }>;
+  try {
+    addresses = await lookup(host, { all: true, verbatim: true });
+  } catch (error) {
+    throw new Error(`Could not resolve host ${host}: ${String(error)}`);
+  }
+  if (addresses.length === 0) {
+    throw new Error(`Could not resolve host ${host}`);
+  }
+  for (const { address } of addresses) {
+    if (isBlockedAddress(address)) {
+      throw new Error(
+        `Blocked host ${host}: resolves to private or local address ${address}`,
+      );
+    }
+  }
+}
 
 let searxngChild: ChildProcess | null = null;
 let searxngStart: Promise<void> | null = null;
@@ -228,38 +301,49 @@ export default function (pi: ExtensionAPI) {
       } catch {
         throw new Error(`Invalid URL: ${params.url}`);
       }
-      if (url.protocol !== "http:" && url.protocol !== "https:") {
-        throw new Error(
-          `Unsupported URL scheme: ${url.protocol} (only http and https)`,
-        );
-      }
 
       const timeout = AbortSignal.timeout(TIMEOUT_MS);
       const combined = signal ? AbortSignal.any([signal, timeout]) : timeout;
 
+      let currentUrl = url;
       let response: Response;
-      try {
-        response = await fetch(url, {
-          signal: combined,
-          redirect: "follow",
-          headers: {
-            "User-Agent":
-              "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36 pi-web-fetch/1.0",
-            Accept:
-              "text/html,application/xhtml+xml,application/json,text/plain,*/*;q=0.8",
-          },
-        });
-      } catch (error) {
-        const reason =
-          combined.aborted && !signal?.aborted
-            ? `timed out after ${TIMEOUT_MS / 1000}s`
-            : String(error);
-        throw new Error(`Fetch failed for ${url.href}: ${reason}`);
+      for (let redirects = 0; ; redirects++) {
+        await assertAllowedUrl(currentUrl);
+        try {
+          response = await fetch(currentUrl, {
+            signal: combined,
+            redirect: "manual",
+            headers: {
+              "User-Agent":
+                "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36 pi-web-fetch/1.0",
+              Accept:
+                "text/html,application/xhtml+xml,application/json,text/plain,*/*;q=0.8",
+            },
+          });
+        } catch (error) {
+          const reason =
+            combined.aborted && !signal?.aborted
+              ? `timed out after ${TIMEOUT_MS / 1000}s`
+              : String(error);
+          throw new Error(`Fetch failed for ${currentUrl.href}: ${reason}`);
+        }
+        if (!REDIRECT_STATUSES.has(response.status)) break;
+        const location = response.headers.get("location");
+        if (!location) break;
+        await response.body?.cancel().catch(() => {});
+        if (redirects >= MAX_REDIRECTS) {
+          throw new Error(`Too many redirects for ${url.href}`);
+        }
+        try {
+          currentUrl = new URL(location, currentUrl);
+        } catch {
+          throw new Error(`Invalid redirect URL from ${currentUrl.href}: ${location}`);
+        }
       }
 
       if (!response.ok) {
         throw new Error(
-          `HTTP ${response.status} ${response.statusText} for ${url.href}`,
+          `HTTP ${response.status} ${response.statusText} for ${currentUrl.href}`,
         );
       }
 

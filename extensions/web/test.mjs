@@ -10,6 +10,21 @@ registerHooks({
         shortCircuit: true,
       };
     }
+    if (specifier === "node:dns/promises") {
+      return {
+        url: "data:text/javascript," + encodeURIComponent(`
+          export async function lookup(host) {
+            if (host === "private.test") return [{ address: "10.0.0.1", family: 4 }];
+            if (host === "mixed.test") return [
+              { address: "93.184.216.34", family: 4 },
+              { address: "127.0.0.1", family: 4 },
+            ];
+            return [{ address: "93.184.216.34", family: 4 }];
+          }
+        `),
+        shortCircuit: true,
+      };
+    }
     return nextResolve(specifier, context);
   },
 });
@@ -28,12 +43,25 @@ const pages = {
   "/medium": `<html><body><p>${"alpha beta ".repeat(400)}</p></body></html>`,
   "/long": `<html><body><p>${"alpha beta ".repeat(2000)}</p></body></html>`,
 };
+let privateRedirect;
 const server = http.createServer((req, res) => {
+  if (req.url === "/redirect") {
+    res.writeHead(302, { location: "/small" });
+    res.end();
+    return;
+  }
+  if (req.url === "/redirect-private") {
+    res.writeHead(302, { location: privateRedirect });
+    res.end();
+    return;
+  }
   res.setHeader("content-type", "text/html; charset=utf-8");
   res.end(pages[req.url] ?? pages["/small"]);
 });
 await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
-const base = `http://127.0.0.1:${server.address().port}`;
+const port = server.address().port;
+const base = `http://localhost:${port}`;
+privateRedirect = `http://127.0.0.1:${port}/small`;
 
 try {
   const small = await webFetch.execute("1", { url: `${base}/small` });
@@ -71,6 +99,31 @@ try {
   const beyond = await webFetch.execute("7", { url: `${base}/medium`, offset: full.details.totalChars + 10 });
   assert.equal(beyond.details.returnedChars, 0);
   assert.match(beyond.content[0].text, /at or beyond end of content/);
+
+  const redirected = await webFetch.execute("8", { url: `${base}/redirect` });
+  assert.equal(redirected.content[0].text, "small page");
+
+  const blockedUrls = [
+    `http://127.0.0.1:${port}/small`,
+    "http://10.1.2.3/",
+    "http://172.16.0.1/",
+    "http://192.168.1.1/",
+    "http://169.254.169.254/latest/meta-data/",
+    "http://[::1]/",
+    "http://[::ffff:127.0.0.1]/",
+    "http://[fc00::1]/",
+    "http://[fe80::1]/",
+    "http://private.test/",
+    "http://mixed.test/",
+    "http://printer.local/",
+  ];
+  for (const url of blockedUrls) {
+    await assert.rejects(() => webFetch.execute("9", { url }), /blocked|private|local/i, url);
+  }
+  await assert.rejects(
+    () => webFetch.execute("10", { url: `${base}/redirect-private` }),
+    /blocked|private|local/i,
+  );
 } finally {
   server.close();
 }
