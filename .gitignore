@@ -1,0 +1,13 @@
+# Secrets and local state
+auth.json
+memories/
+sessions/
+crashes.json
+models-store.json
+extensions/web/searx/result
+
+# Personal scratch
+todo.md
+
+# Dependencies
+node_modules/

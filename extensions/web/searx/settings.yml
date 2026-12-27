@@ -1,0 +1,42 @@
+use_default_settings:
+  engines:
+    keep_only:
+      - bing
+      - yandex
+      - mwmbl
+      - wikipedia
+
+general:
+  instance_name: "pi-searxng"
+  donation_url: false
+  contact_url: false
+  privacypolicy_url: false
+  enable_metrics: false
+
+engines:
+  - name: bing
+    disabled: false
+  - name: yandex
+    disabled: false
+  - name: mwmbl
+    disabled: false
+  - name: wikipedia
+    disabled: false
+    display_type: [infobox, list]
+
+search:
+  safe_search: 2
+  formats: [json]
+
+server:
+  base_url: "http://127.0.0.1:8888/"
+  port: 8888
+  bind_address: "127.0.0.1"
+  secret_key: "d68b4f6df325fd26f404ab000ef87715e51cd95acbf7d72f"
+  limiter: false
+  public_instance: false
+  method: GET
+
+outgoing:
+  request_timeout: 5.0
+  max_request_timeout: 15.0
