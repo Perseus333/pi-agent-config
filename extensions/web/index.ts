@@ -15,7 +15,7 @@ import { convert } from "html-to-text";
 import { Type } from "typebox";
 import { spawn, type ChildProcess } from "node:child_process";
 import { lookup } from "node:dns/promises";
-import { BlockList, isIP } from "node:net";
+import { BlockList, createServer, isIP } from "node:net";
 import { homedir } from "node:os";
 import { join } from "node:path";
 
@@ -26,10 +26,10 @@ const MAX_RESULTS = 40;
 const SNIPPET_MAX_CHARS = 300;
 const DEFAULT_FETCH_CHARS = 1500;
 const MAX_FETCH_CHARS = 10_000;
-const SEARXNG_URL =
-  process.env.PI_SEARXNG_URL?.trim() || "http://127.0.0.1:8888/search";
-const AUTO_START_SEARXNG = !process.env.PI_SEARXNG_URL?.trim();
-const SEARXNG_HEALTH_URL = new URL("/healthz", SEARXNG_URL).href;
+const CONFIGURED_SEARXNG_URL = process.env.PI_SEARXNG_URL?.trim();
+const DEFAULT_SEARXNG_URL = "http://127.0.0.1:8888/search";
+let searxngUrl = CONFIGURED_SEARXNG_URL || DEFAULT_SEARXNG_URL;
+const AUTO_START_SEARXNG = !CONFIGURED_SEARXNG_URL;
 const SEARXNG_DIR = join(homedir(), ".pi", "agent", "extensions", "web", "searx");
 const SEARXNG_RUN = join(SEARXNG_DIR, "run.sh");
 const SEARXNG_START_TIMEOUT_MS = 10_000;
@@ -110,7 +110,7 @@ let searxngStart: Promise<void> | null = null;
 
 async function searxngReady(): Promise<boolean> {
   try {
-    const response = await fetch(SEARXNG_HEALTH_URL, {
+    const response = await fetch(new URL("/healthz", searxngUrl).href, {
       signal: AbortSignal.timeout(500),
     });
     return response.ok;
@@ -119,11 +119,34 @@ async function searxngReady(): Promise<boolean> {
   }
 }
 
+async function findFreePort(): Promise<number> {
+  for (const preferred of [8888, 0]) {
+    const server = createServer();
+    try {
+      await new Promise<void>((resolve, reject) => {
+        server.once("error", reject);
+        server.listen(preferred, "127.0.0.1", resolve);
+      });
+      const address = server.address();
+      const port =
+        typeof address === "object" && address ? address.port : 0;
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      if (port) return port;
+    } catch (error) {
+      server.close();
+      if (preferred === 0) throw error;
+    }
+  }
+  throw new Error("Could not find a free port for SearXNG");
+}
+
 async function ensureSearxng(): Promise<void> {
   if (!AUTO_START_SEARXNG || (await searxngReady())) return;
   if (!searxngStart) {
     searxngStart = (async () => {
-      const child = spawn(SEARXNG_RUN, [], {
+      const port = await findFreePort();
+      searxngUrl = `http://127.0.0.1:${port}/search`;
+      const child = spawn(SEARXNG_RUN, [String(port)], {
         cwd: SEARXNG_DIR,
         stdio: "ignore",
       });
@@ -183,7 +206,7 @@ async function searchSearxng(
   maxResults: number,
   signal: AbortSignal,
 ): Promise<SearchResult[]> {
-  const url = new URL(SEARXNG_URL);
+  const url = new URL(searxngUrl);
   url.searchParams.set("q", query);
   url.searchParams.set("format", "json");
 
