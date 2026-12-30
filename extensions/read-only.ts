@@ -11,7 +11,7 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 
 const CUSTOM_TYPE = "read-only-mode";
 
-const READ_ONLY_TOOLS = new Set(["read", "ls", "grep", "find", "web_search", "web_fetch"]);
+const READ_ONLY_TOOLS = new Set(["read", "ls", "grep", "find", "web_search", "web_fetch", "compact"]);
 
 const SAFE_COMMANDS = new Set([
 	"basename",
